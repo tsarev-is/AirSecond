@@ -1,0 +1,1206 @@
+import { Palette } from "std-widgets.slint";
+
+export enum Phase {
+    searching, choose, waiting, code, pairing, idle,
+    connecting, permission, connected, reconnecting, disconnecting, failed
+}
+
+/// Why something went wrong. Rust gives the exact words for `other`.
+export enum Cause {
+    none, unreachable, code, unpaired, declined, ended, sound, other
+}
+
+export enum Output {
+    screen-computer, screen-tv, screen-both, audio-tv, audio-both
+}
+
+export struct Television {
+    id: string,
+    name: string
+}
+
+global T {
+    out property <bool> dark:
+        Palette.color-scheme == ColorScheme.dark;
+
+    out property <color> paper: dark ? #171e20 : #f8f8f4;
+    out property <color> field: dark ? #243033 : #ffffff;
+    out property <color> ink: dark ? #f1f5f2 : #192f32;
+    out property <color> sub: dark ? #afbfbe : #516566;
+    out property <color> line: dark ? #425255 : #d5dfdb;
+    out property <color> wash: dark ? #303f41 : #e6eeea;
+    out property <color> sea: dark ? #79dfc7 : #006b60;
+    out property <color> on-sea: dark ? #10332f : #ffffff;
+    out property <color> focus: dark ? #9dcaff : #175dae;
+    out property <color> error: dark ? #ffaca1 : #aa3529;
+}
+
+component Label inherits Text {
+    wrap: word-wrap;
+    color: T.ink;
+    vertical-alignment: center;
+}
+
+// Shared pointer, keyboard and accessibility behavior
+
+component Control inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <bool> solid;
+    in property <bool> tab-stop: true;
+    in property <bool> flat;
+
+    out property <bool> focused: keys.has-focus;
+
+    callback activate();
+    callback navigate(KeyEvent) -> EventResult;
+
+    min-height: 40px;
+    border-radius: 9px;
+    border-width: 1px;
+    border-color: flat || solid ? transparent : T.line;
+
+    if root.focused: Rectangle {
+        x: -3px;
+        y: -3px;
+        width: root.width + 6px;
+        height: root.height + 6px;
+        border-width: 2px;
+        border-radius: 12px;
+        border-color: T.focus;
+    }
+
+    background: !enabled ? T.wash :
+        solid ? (hit.pressed ? T.sea.darker(15%) :
+                 hit.has-hover ? T.sea.darker(7%) : T.sea) :
+        hit.pressed ? T.line :
+        hit.has-hover ? T.wash :
+        flat ? transparent : T.field;
+
+    accessible-role: button;
+    accessible-label: label;
+    accessible-enabled: enabled;
+
+    accessible-action-default => {
+        if root.enabled { root.activate(); }
+    }
+
+    forward-focus: keys;
+
+    keys := FocusScope {
+        enabled: root.enabled && root.tab-stop;
+
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == Key.Space {
+                if !e.repeat { root.activate(); }
+                return accept;
+            }
+            return root.navigate(e);
+        }
+    }
+
+    hit := TouchArea {
+        enabled: root.enabled;
+
+        clicked => {
+            if keys.enabled { keys.focus(); }
+            root.activate();
+        }
+    }
+}
+
+component Button inherits Control {
+    in property <length> size: 15px;
+
+    min-height: self.solid ? 46px : 40px;
+
+    VerticalLayout {
+        padding: 8px;
+
+        Label {
+            text: root.label;
+            font-size: root.size;
+            font-weight: 600;
+            color: !root.enabled ? T.sub :
+                root.solid ? T.on-sea :
+                root.flat ? T.sea : T.ink;
+            horizontal-alignment: center;
+            accessible-role: none;
+        }
+    }
+}
+
+component Toggle inherits Control {
+    in property <bool> checked;
+
+    flat: true;
+    accessible-role: switch;
+    accessible-checkable: true;
+    accessible-checked: checked;
+
+    HorizontalLayout {
+        spacing: 12px;
+        padding: 6px;
+
+        Label {
+            text: root.label;
+            horizontal-stretch: 1;
+            accessible-role: none;
+        }
+
+        Rectangle {
+            width: 40px;
+
+            Rectangle {
+                width: 40px;
+                height: 24px;
+                border-radius: 12px;
+                background: root.checked ? T.sea : T.sub;
+
+                Rectangle {
+                    x: root.checked ? 19px : 3px;
+                    y: 3px;
+                    width: 18px;
+                    height: 18px;
+                    border-radius: 9px;
+                    background: root.checked ? T.on-sea : T.paper;
+
+                    animate x {
+                        duration: 110ms;
+                        easing: ease-out;
+                    }
+                }
+            }
+        }
+    }
+}
+
+component SoundPicker inherits Rectangle {
+    in property <int> value;
+    in property <bool> screen;
+    callback pick(int);
+
+    private property <bool> moving;
+
+    background: T.wash;
+    border-radius: 12px;
+    accessible-role: radio-group;
+    accessible-label: @tr("Sound");
+
+    HorizontalLayout {
+        padding: 3px;
+        spacing: 4px;
+
+        for title[i] in [
+            @tr("This computer"), @tr("TV"), @tr("Both")
+        ] : Button {
+            label: title;
+            size: 14px;
+            solid: i == root.value;
+            flat: true;
+            enabled: i != 0 || root.screen;
+            tab-stop: self.solid;
+
+            preferred-width: i == 0 ? 150px :
+                             i == 1 ? 108px : 80px;
+            horizontal-stretch: 1;
+            min-height: 38px;
+
+            accessible-role: radio-button;
+            accessible-checked: self.solid;
+            accessible-checkable: true;
+
+            activate => {
+                if !self.solid {
+                    root.moving = true;
+                    root.pick(i);
+                }
+            }
+
+            changed solid => {
+                if self.solid && root.moving {
+                    root.moving = false;
+                    self.focus();
+                }
+            }
+
+            navigate(e) => {
+                if e.text == Key.LeftArrow ||
+                   e.text == Key.RightArrow {
+                    let first = root.screen ? 0 : 1;
+                    root.moving = true;
+
+                    root.pick(e.text == Key.LeftArrow ?
+                        (i == first ? 2 : i - 1) :
+                        (i == 2 ? first : i + 1));
+
+                    return accept;
+                }
+                return reject;
+            }
+        }
+    }
+}
+
+component Chevron inherits Rectangle {
+    in property <bool> up;
+
+    width: 14px;
+
+    Path {
+        width: 14px;
+        height: 8px;
+        fill: T.sub;
+        commands: root.up ? "M0 7 H3 L7 3 L11 7 H14 L7 0 Z" : "M0 0 H3 L7 4 L11 0 H14 L7 7 Z";
+    }
+}
+
+// Dropdown or disclosure row
+
+component DropRow inherits Control {
+    in property <[string]> items;
+    in property <int> value;
+    in property <bool> expanded;
+
+    callback pick(int);
+    callback toggle();
+
+    private property <int> cursor;
+    private property <bool> menu: items.length > 0;
+
+    flat: true;
+    accessible-role: combobox;
+    accessible-expandable: true;
+    accessible-expanded: menu ? pop.is-open : expanded;
+    accessible-value: menu ? items[value] : "";
+
+    accessible-action-expand => {
+        if !root.accessible-expanded { root.activate(); }
+    }
+
+    function choose(i: int) {
+        pop.close();
+        root.pick(i);
+    }
+
+    activate => {
+        if root.menu {
+            root.cursor = root.value;
+            pop.show();
+        } else {
+            root.toggle();
+        }
+    }
+
+    navigate(e) => {
+        if e.text == Key.DownArrow && root.menu {
+            root.activate();
+            return accept;
+        }
+        return reject;
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        padding: 6px;
+
+        Label {
+            text: root.label;
+            horizontal-stretch: 1;
+            accessible-role: none;
+        }
+
+        if root.menu: Label {
+            text: root.items[root.value];
+            color: T.sea;
+            horizontal-alignment: right;
+            accessible-role: none;
+        }
+
+        Chevron {
+            up: root.accessible-expanded;
+        }
+    }
+
+    pop := PopupWindow {
+        width: root.width;
+        y: -self.height;
+        height: choices.preferred-height;
+
+        close-policy: close-on-click-outside;
+        forward-focus: nav;
+
+        nav := FocusScope {
+            accessible-role: list;
+            accessible-label: root.label;
+            accessible-value: root.items[root.cursor];
+            accessible-live-region: polite;
+
+            key-pressed(e) => {
+                if e.text == Key.UpArrow {
+                    root.cursor = max(0, root.cursor - 1);
+                } else if e.text == Key.DownArrow {
+                    root.cursor = min(root.items.length - 1,
+                                      root.cursor + 1);
+                } else if e.text == Key.Return ||
+                          e.text == Key.Space {
+                    root.choose(root.cursor);
+                } else if e.text == Key.Escape ||
+                          e.text == Key.Tab {
+                    pop.close();
+                } else {
+                    return reject;
+                }
+                return accept;
+            }
+        }
+
+        Rectangle {
+            background: T.field;
+            border-color: T.sub;
+            border-width: 1px;
+            border-radius: 12px;
+
+            choices := VerticalLayout {
+                padding: 4px;
+
+                for item[i] in root.items: Rectangle {
+                    min-height: 38px;
+                    border-radius: 8px;
+                    background: root.cursor == i ?
+                        T.wash : transparent;
+
+                    accessible-role: list-item;
+                    accessible-label: item;
+                    accessible-item-selectable: true;
+                    accessible-item-selected: root.value == i;
+                    accessible-action-default => {
+                        root.choose(i);
+                    }
+
+                    VerticalLayout {
+                        padding: 8px;
+
+                        Label {
+                            text: item;
+                            accessible-role: none;
+                            color: root.value == i ? T.sea : T.ink;
+                            font-weight: root.value == i ? 700 : 400;
+                        }
+                    }
+
+                    TouchArea {
+                        moved => { root.cursor = i; }
+                        clicked => { root.choose(i); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Numeric input with paste validation
+
+component Digits inherits TextInput {
+    in property <int> cap: 4;
+    in property <string> fallback;
+    callback valid(string);
+
+    input-type: number;
+    text: fallback;
+
+    edited => {
+        let s = self.text;
+
+        if s.character-count <= root.cap &&
+           s.replace-all("0","").replace-all("1","")
+            .replace-all("2","").replace-all("3","")
+            .replace-all("4","").replace-all("5","")
+            .replace-all("6","").replace-all("7","")
+            .replace-all("8","").replace-all("9","") == "" {
+            root.valid(s);
+        } else {
+            self.text = root.fallback;
+            self.set-selection-offsets(
+                root.fallback.character-count,
+                root.fallback.character-count
+            );
+        }
+    }
+}
+
+// One real input behind four visual cells
+
+component CodeEntry inherits Rectangle {
+    out property <string> code;
+    callback submit(string);
+
+    height: 56px;
+    forward-focus: pin;
+
+    init => { pin.focus(); }
+
+    pin := Digits {
+        fallback: root.code;
+        valid(s) => { root.code = s; }
+
+        width: 100%;
+        height: 100%;
+        color: transparent;
+        text-cursor-width: 0px;
+        selection-foreground-color: transparent;
+        selection-background-color: transparent;
+
+        accessible-label: @tr("4-digit TV code");
+
+        accepted => {
+            if root.code.character-count == 4 {
+                root.submit(root.code);
+            }
+        }
+    }
+
+    HorizontalLayout {
+        alignment: center;
+        spacing: 8px;
+
+        for i in 4: Rectangle {
+            width: 48px;
+            border-radius: 9px;
+
+            property <int> a: pin.anchor-position-byte-offset;
+            property <int> b: pin.cursor-position-byte-offset;
+            property <bool> current:
+                pin.has-focus && i == clamp(min(a,b), 0, 3);
+
+            border-width: current ? 2px : 1px;
+            border-color: current ? T.focus : T.sub;
+            background: pin.has-focus &&
+                i >= min(a,b) && i < max(a,b) ?
+                T.wash : T.field;
+
+            Text {
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                font-size: 26px;
+                font-weight: 600;
+                color: T.ink;
+                accessible-role: none;
+
+                text: i >= root.code.character-count ? "" : "" +
+                    Math.mod(
+                        floor(root.code.to-float() /
+                            Math.pow(10,
+                                root.code.character-count - 1 - i)),
+                        10
+                    );
+            }
+
+            TouchArea {
+                clicked => {
+                    pin.focus();
+                    let p = min(i, root.code.character-count);
+
+                    pin.set-selection-offsets(
+                        p, min(p + 1, root.code.character-count)
+                    );
+                }
+            }
+        }
+    }
+}
+
+// Manual bitrate limit
+
+component Limit inherits Rectangle {
+    in property <int> mbps;
+    callback update(int);
+
+    height: 42px;
+    border-radius: 9px;
+    background: T.field;
+    border-color: rate.has-focus ? T.focus : T.sub;
+    border-width: rate.has-focus ? 2px : 1px;
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 8px;
+
+        rate := Digits {
+            cap: 6;
+            fallback: "" + root.mbps;
+            color: T.ink;
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+
+            accessible-label: @tr("Limit in Mbit/s");
+
+            valid(s) => {
+                if s.to-float() > 0 {
+                    root.update(s.to-float());
+                }
+            }
+
+            changed has-focus => {
+                if !self.has-focus {
+                    self.text = self.fallback;
+                }
+            }
+
+            accepted => {
+                self.text = self.fallback;
+                self.select-all();
+            }
+        }
+
+        Label {
+            text: @tr("Mbit/s");
+            color: T.sub;
+        }
+    }
+}
+
+// Signature illustration
+
+component Horizon inherits Rectangle {
+    in property <bool> live;
+    in property <bool> audio;
+    in property <bool> busy;
+
+    height: 74px;
+
+    Rectangle {
+        width: 104px;
+        height: 74px;
+
+        Rectangle {
+            y: 58px;
+            width: 12px;
+            height: 14px;
+            background: T.sub;
+        }
+
+        Rectangle {
+            y: 70px;
+            width: 48px;
+            height: 4px;
+            border-radius: 2px;
+            background: T.ink;
+        }
+
+        Rectangle {
+            y: 0px;
+            height: 62px;
+            background: T.ink;
+            border-radius: 11px;
+
+            Rectangle {
+                width: 96px;
+                height: 54px;
+                border-radius: 7px;
+                clip: true;
+
+                background: root.live ?
+                    (root.audio ? #006b60 : #98e3d3) : T.line;
+
+                if root.live && root.audio: HorizontalLayout {
+                    alignment: center;
+                    spacing: 5px;
+
+                    for h in [
+                        10px, 24px, 36px, 18px, 10px
+                    ]: Rectangle {
+                        width: 5px;
+
+                        Rectangle {
+                            height: h;
+                            border-radius: 3px;
+                            background: #ffe198;
+                        }
+                    }
+                }
+
+                if !root.audio || !root.live: Rectangle {
+                    Rectangle {
+                        visible: !root.busy;
+                        x: 57px;
+                        y: root.live ? 9px : 23px;
+                        width: 22px;
+                        height: 22px;
+                        border-radius: 11px;
+                        background: root.live ? #ffe198 : T.dark ? T.sub : T.paper;
+
+                        animate y {
+                            duration: 180ms;
+                            easing: ease-out;
+                        }
+                    }
+
+                    if root.busy: HorizontalLayout {
+                        y: 15px;
+                        height: 6px;
+                        alignment: center;
+                        spacing: 5px;
+
+                        for i in 3: Rectangle {
+                            width: 6px;
+                            border-radius: 3px;
+                            background: T.sub;
+                        }
+                    }
+
+                    Path {
+                        width: 96px;
+                        height: 54px;
+                        viewbox-width: 96;
+                        viewbox-height: 54;
+                        commands:
+                            "M0 39 Q28 47 56 33 T96 26 V54 H0 Z";
+                        fill: root.live ? #25998a : T.sub;
+                    }
+
+                    Path {
+                        width: 96px;
+                        height: 54px;
+                        viewbox-width: 96;
+                        viewbox-height: 54;
+                        commands:
+                            "M0 29 Q21 25 48 39 T96 43 V54 H0 Z";
+                        fill: root.live ? #075653 : T.ink;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Native tray, no additional window
+
+export component Tray inherits SystemTrayIcon {
+    in property <string> tv;
+    in property <bool> ready;
+    in property <bool> active;
+    in property <string> version;
+    callback open-window();
+    callback connect();
+    callback disconnect();
+    callback update();
+    callback quit();
+
+    icon: active ? @image-url("icons/connected.svg") : @image-url("icons/disconnected.svg");
+    title: @tr("AirSecond");
+    tooltip: active && tv != "" ? @tr("AirSecond") + " · " + tv : @tr("AirSecond");
+
+    clicked => { root.open-window(); }
+
+    Menu {
+        MenuItem {
+            title: @tr("Open AirSecond");
+            activated => { root.open-window(); }
+        }
+
+        MenuItem {
+            title: root.active ? @tr("Disconnect") : @tr("Connect");
+            enabled: root.active || root.ready;
+            activated => {
+                if root.active { root.disconnect(); } else { root.connect(); }
+            }
+        }
+
+        MenuSeparator {}
+
+        if root.version != "": MenuItem {
+            title: @tr("Update to {}", root.version);
+            activated => { root.update(); }
+        }
+
+        MenuItem {
+            title: @tr("Quit");
+            activated => { root.quit(); }
+        }
+    }
+}
+
+export component MainWindow inherits Window {
+    in property <Phase> phase: Phase.searching;
+    in property <[Television]> tvs;
+    in property <string> tv;
+    in property <bool> can-return;
+    in property <Cause> cause;
+    in property <string> detail;
+    /// A resolution that is not in the usual list, chosen in the desktop's settings.
+    in property <string> other-resolution;
+
+    in property <int> pixels-x;
+    in property <int> pixels-y;
+    in property <int> fps;
+
+    in-out property <Output> output: Output.screen-computer;
+    in-out property <int> resolution: 0;
+    in-out property <int> limit: 0;
+    in-out property <bool> at-login: false;
+
+    /// Whether this program can replace itself, and whether it looks for new versions.
+    in property <bool> updatable;
+    in-out property <bool> updates: true;
+    /// A newer version, how much of it is here if it is being installed, and why it could not be.
+    in property <string> version;
+    in property <int> update-percent: -1;
+    in property <string> update-problem;
+
+    callback search();
+    callback select-tv(string);
+    callback pair(string);
+    callback back();
+    callback connect();
+    callback disconnect();
+    callback apply-settings();
+    callback update();
+    /// While typing, so that it should wait for the rest of the number.
+    callback apply-limit();
+    /// The window does not follow its content by itself once it is open.
+    callback fit();
+
+    out property <length> fitting: min(720px, body.preferred-height);
+    changed fitting => { root.fit(); }
+
+    out property <bool> screen:
+        output != Output.audio-tv &&
+        output != Output.audio-both;
+
+    out property <int> sound:
+        output == Output.screen-computer ? 0 :
+        output == Output.screen-tv ||
+        output == Output.audio-tv ? 1 : 2;
+
+    function route(video: bool, audio: int) {
+        root.output = video ?
+            (audio == 0 ? Output.screen-computer :
+             audio == 1 ? Output.screen-tv :
+                          Output.screen-both) :
+            (audio == 2 ? Output.audio-both :
+                          Output.audio-tv);
+
+        root.apply-settings();
+    }
+
+    private property <bool> finding:
+        phase == Phase.searching || phase == Phase.choose;
+
+    private property <bool> pairing:
+        phase == Phase.waiting ||
+        phase == Phase.code ||
+        phase == Phase.pairing;
+
+    private property <bool> ready:
+        phase == Phase.idle || phase == Phase.failed;
+
+    private property <bool> live:
+        phase == Phase.connected;
+
+    private property <bool> recovering:
+        phase == Phase.reconnecting;
+
+    private property <bool> busy:
+        phase == Phase.searching ||
+        phase == Phase.waiting ||
+        phase == Phase.pairing ||
+        phase == Phase.connecting ||
+        phase == Phase.permission ||
+        phase == Phase.disconnecting ||
+        recovering;
+
+    private property <bool> details;
+
+    private property <string> reason: {
+        if cause == Cause.none { return ""; }
+        if cause == Cause.unreachable {
+            return @tr("The TV doesn’t respond. Make sure it is on and in the same network.");
+        }
+        if cause == Cause.code { return @tr("That code didn’t work. The TV shows a new one."); }
+        if cause == Cause.unpaired { return @tr("The TV no longer knows this computer. Choose it again."); }
+        if cause == Cause.declined { return @tr("The desktop was not allowed to add a screen."); }
+        if cause == Cause.ended { return @tr("The session was ended on the TV."); }
+        if cause == Cause.sound { return @tr("This TV takes no sound from this computer."); }
+        return detail;
+    }
+
+    private property <string> status: {
+        if phase == Phase.searching {
+            return @tr("Looking for TVs…");
+        }
+
+        if phase == Phase.choose {
+            return tvs.length > 0 ?
+                @tr("Choose a TV") : @tr("No TVs found");
+        }
+
+        if phase == Phase.waiting {
+            return @tr("Waiting for the TV to show a code…");
+        }
+
+        if phase == Phase.code {
+            return @tr("Enter the 4-digit code shown on your TV.");
+        }
+
+        if phase == Phase.pairing {
+            return @tr("Checking the code…");
+        }
+
+        if phase == Phase.idle {
+            return @tr("Disconnected");
+        }
+
+        if phase == Phase.connecting {
+            return @tr("Connecting…");
+        }
+
+        if phase == Phase.permission {
+            return @tr("Allow screen sharing in the other window.");
+        }
+
+        if recovering {
+            return @tr("Connection lost. Reconnecting…");
+        }
+
+        if phase == Phase.disconnecting {
+            return @tr("Disconnecting…");
+        }
+
+        if phase == Phase.failed {
+            return @tr("Couldn’t connect");
+        }
+
+        if !screen {
+            return @tr("Connected · Sound only");
+        }
+
+        if pixels-x > 0 && pixels-y > 0 && fps > 0 {
+            return @tr("Connected · {} × {}, {} fps",
+                       pixels-x, pixels-y, fps);
+        }
+
+        return @tr("Connected");
+    }
+
+    title: @tr("AirSecond");
+    icon: @image-url("icons/app.svg");
+    min-width: 404px;
+    max-width: 404px;
+    preferred-height: fitting;
+    background: T.paper;
+    default-font-size: 15px;
+
+    changed phase => { scroll.content-y = 0px; }
+
+    scroll := Flickable {
+        content-width: root.width;
+        content-height: body.preferred-height;
+
+        body := VerticalLayout {
+            width: 404px;
+            height: self.preferred-height;
+            padding: 22px;
+            spacing: 12px;
+
+            Horizon {
+                live: root.live;
+                audio: !root.screen;
+                busy: root.busy;
+            }
+
+            // TV name and connection state
+
+            VerticalLayout {
+                spacing: 4px;
+
+                if root.ready: Control {
+                    flat: true;
+                    label: @tr("Change TV, currently {}", root.tv);
+
+                    activate => { root.search(); }
+
+                    HorizontalLayout {
+                        alignment: center;
+                        padding: 6px;
+                        spacing: 8px;
+
+                        Label {
+                            text: root.tv;
+                            font-size: 21px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            accessible-role: none;
+                        }
+
+                        Chevron {}
+                    }
+                }
+
+                if !root.finding && !root.ready: Label {
+                    text: root.tv;
+                    font-size: 21px;
+                    font-weight: 600;
+                    min-height: 40px;
+                    horizontal-alignment: center;
+                }
+
+                Label {
+                    text: root.status;
+                    horizontal-alignment: center;
+                    accessible-live-region: polite;
+
+                    font-size: root.finding ? 21px : 15px;
+                    font-weight: root.finding ? 600 : 400;
+
+                    color: root.live ? T.sea :
+                        root.phase == Phase.failed ? T.error :
+                        root.finding ||
+                        root.phase == Phase.permission ?
+                            T.ink : T.sub;
+                }
+
+                if root.reason != "": Label {
+                    text: root.reason;
+                    color: root.phase == Phase.connecting || root.recovering ? T.sub : T.error;
+                    horizontal-alignment: center;
+                    accessible-live-region: assertive;
+                }
+            }
+
+            // Discovery
+
+            if root.finding: VerticalLayout {
+                spacing: 8px;
+
+                if root.phase == Phase.choose &&
+                   root.tvs.length == 0 &&
+                   root.reason == "": Label {
+                    text: @tr("Make sure your TV is on and connected to the same network as this computer.");
+                    horizontal-alignment: center;
+                    color: T.sub;
+                }
+
+                for device in root.tvs: Button {
+                    label: device.name;
+
+                    activate => {
+                        root.select-tv(device.id);
+                    }
+                }
+
+                if root.phase == Phase.choose: Button {
+                    solid: root.tvs.length == 0;
+                    flat: !self.solid;
+                    label: @tr("Search again");
+
+                    activate => { root.search(); }
+                }
+
+                if root.can-return: Button {
+                    flat: true;
+                    label: @tr("Back");
+
+                    activate => { root.back(); }
+                }
+            }
+
+            // Pairing
+
+            if root.pairing: VerticalLayout {
+                spacing: 12px;
+
+                if root.phase == Phase.code: VerticalLayout {
+                    spacing: 16px;
+
+                    entry := CodeEntry {
+                        submit(s) => { root.pair(s); }
+                    }
+
+                    Button {
+                        label: @tr("Pair");
+                        solid: true;
+                        enabled: entry.code.character-count == 4;
+
+                        activate => { root.pair(entry.code); }
+                    }
+                }
+
+                Button {
+                    label: @tr("Back");
+                    flat: true;
+
+                    activate => { root.back(); }
+                }
+            }
+
+            // Everyday controls
+
+            if !root.finding && !root.pairing: VerticalLayout {
+                spacing: 12px;
+
+                Button {
+                    label: root.ready ?
+                        (root.phase == Phase.failed ?
+                            @tr("Try again") : @tr("Connect")) :
+                        root.live || root.recovering ?
+                            @tr("Disconnect") : @tr("Cancel");
+
+                    solid: root.ready;
+                    enabled: root.phase != Phase.disconnecting;
+                    min-height: 46px;
+
+                    activate => {
+                        if root.ready {
+                            root.connect();
+                        } else {
+                            root.disconnect();
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 6px;
+
+                    Toggle {
+                        label: @tr("Use as a screen");
+                        checked: root.screen;
+
+                        activate => {
+                            root.route(!root.screen, root.sound);
+                        }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 6px;
+
+                        Label {
+                            text: @tr("Sound");
+                            accessible-role: none;
+                        }
+                    }
+
+                    SoundPicker {
+                        value: root.sound;
+                        screen: root.screen;
+
+                        pick(i) => {
+                            root.route(root.screen, i);
+                        }
+                    }
+                }
+
+                // Rarely changed picture options
+
+                if root.screen: VerticalLayout {
+                    spacing: 4px;
+
+                    DropRow {
+                        label: @tr("Picture settings");
+                        expanded: root.details;
+                        accessible-role: button;
+
+                        toggle => {
+                            root.details = !root.details;
+                        }
+                    }
+
+                    if root.details: VerticalLayout {
+                        spacing: 4px;
+
+                        DropRow {
+                            label: @tr("Resolution");
+                            value: root.resolution;
+
+                            items: root.other-resolution == "" ? [
+                                @tr("Automatic"), "4K", "1440p", "1080p", "720p"
+                            ] : [
+                                @tr("Automatic"), "4K", "1440p", "1080p", "720p", root.other-resolution
+                            ];
+
+                            pick(i) => {
+                                root.resolution = i;
+                                root.apply-settings();
+                            }
+                        }
+
+                        DropRow {
+                            label: @tr("Bitrate");
+                            value: root.limit > 0 ? 1 : 0;
+
+                            items: [
+                                @tr("Automatic"),
+                                @tr("Set a limit")
+                            ];
+
+                            pick(i) => {
+                                root.limit = i == 0 ? 0 :
+                                    (root.limit > 0 ?
+                                        root.limit : 20);
+
+                                root.apply-settings();
+                            }
+                        }
+
+                        if root.limit > 0: Limit {
+                            mbps: root.limit;
+
+                            update(n) => {
+                                root.limit = n;
+                                root.apply-limit();
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: T.line;
+                }
+
+                Toggle {
+                    label: @tr("Start at login");
+                    checked: root.at-login;
+
+                    activate => {
+                        root.at-login = !root.at-login;
+                        root.apply-settings();
+                    }
+                }
+
+                if root.updatable: Toggle {
+                    label: @tr("Look for new versions");
+                    checked: root.updates;
+
+                    activate => {
+                        root.updates = !root.updates;
+                        root.apply-settings();
+                    }
+                }
+            }
+
+            // A new version of this program
+
+            if root.version != "" && !root.pairing: VerticalLayout {
+                spacing: 8px;
+
+                Button {
+                    label: root.update-percent < 0 ?
+                        @tr("Update to {}", root.version) :
+                        @tr("Updating… {} %", root.update-percent);
+                    enabled: root.update-percent < 0;
+
+                    activate => { root.update(); }
+                }
+
+                if root.update-problem != "": Label {
+                    text: root.update-problem;
+                    color: T.error;
+                    horizontal-alignment: center;
+                    accessible-live-region: assertive;
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,48 @@
+[package]
+name = "airsecond"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.100.1"
+description = "Use a smart TV as a wireless second monitor or speaker on Linux, over AirPlay"
+repository = "https://github.com/tsarev-is/AirSecond"
+license = "LGPL-3.0-or-later"
+keywords = ["airplay", "wayland", "monitor", "screen", "tv"]
+categories = ["multimedia::video"]
+
+[dependencies]
+anyhow = "1.0.105"
+base64 = "0.23.1"
+chacha20poly1305 = "0.11.0"
+clap = { version = "4.6.10", features = ["derive"] }
+ed25519-dalek = "3.0.0"
+env_logger = "0.11.13"
+gstreamer = "0.25.4"
+gstreamer-app = "0.25.2"
+gstreamer-video = "0.25.4"
+hkdf = "0.13.0"
+libc = "0.2.192"
+log = "0.4.35"
+mdns-sd = "0.23.1"
+num-bigint = "0.5.1"
+pipewire = { version = "0.10.1", features = ["v0_3_49"] }
+plist = "1.11.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+signal-hook = "0.4.6"
+slint = { version = "1.19.1", default-features = false, features = [
+    "std", "compat-1-18", "backend-winit", "renderer-software", "accessibility", "system-tray",
+] }
+socket2 = "0.6.7"
+x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
+zbus = "5"
+
+[build-dependencies]
+slint-build = "1.19.1"
+
+[profile.dev]
+debug = "line-tables-only"
+
+# The window's toolkit is large, and nobody steps through it here.
+[profile.dev.package."*"]
+debug = false
