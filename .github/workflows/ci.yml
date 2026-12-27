@@ -1,0 +1,249 @@
+# dev and pull requests: tests, the AppImage, and its start on old and new distributions.
+# main: the same, and then a release tagged vX.Y.Z with the AppImage, which installed copies update themselves to.
+#
+# X.Y comes from Cargo.toml, and Z is one more than that of the latest vX.Y.* tag, or the one in Cargo.toml if that
+# is higher. A new minor or major version begins with a change there.
+#
+# Actions are pinned by commit, with the version in a comment beside it.
+name: CI
+
+on:
+  push:
+    branches: [dev, main]
+    paths-ignore: ["**.md", "docs/**"]
+  pull_request:
+  workflow_dispatch:
+
+# Runs on main wait for each other instead of being cancelled: each one publishes a release.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-24.04
+    outputs:
+      rust: ${{ steps.versions.outputs.rust }}
+      version: ${{ steps.versions.outputs.version }}
+      release: ${{ steps.versions.outputs.release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Read versions
+        id: versions
+        env:
+          RELEASE: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+        run: |
+          base=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          version=$base
+          if [ "$RELEASE" = true ]; then
+            git ls-remote --tags --refs origin > tags
+            # Run again after its release, a commit does not get another one.
+            done=$(awk -v commit="$GITHUB_SHA" '$1 == commit && $2 ~ /^refs\/tags\/v[0-9.]+$/ { sub("refs/tags/v", "", $2); print $2 }' tags | head -1)
+            if [ -n "$done" ]; then
+              echo "::notice::This commit is v$done already"
+              version=$done
+              RELEASE=false
+            else
+              prefix="refs/tags/v${base%.*}."
+              last=$(awk -v p="$prefix" 'index($2, p) == 1 { s = substr($2, length(p) + 1); if (s ~ /^[0-9]+$/) print s }' tags | sort -n | tail -1)
+              patch=${base##*.}
+              if [ -n "$last" ] && [ $((last + 1)) -gt "$patch" ]; then
+                patch=$((last + 1))
+              fi
+              version="${base%.*}.$patch"
+              newest=$({ sed -n 's/.*refs\/tags\/v\([0-9]*\.[0-9]*\.[0-9]*\)$/\1/p' tags; echo "$version"; } | sort -V | tail -1)
+              if [ "$newest" != "$version" ]; then
+                echo "::error::$version would be older than the release $newest"
+                exit 1
+              fi
+            fi
+          fi
+          {
+            echo "rust=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)"
+            echo "version=$version"
+            echo "release=$RELEASE"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  # What is pushed is public at once. The binary itself, since the action wants a licence for organizations.
+  secrets:
+    name: Secrets
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      # The checksum is the one of gitleaks_<version>_checksums.txt in the same release: both change together.
+      - name: Look for secrets in the whole history
+        env:
+          GITLEAKS_VERSION: 8.30.1
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          archive=$RUNNER_TEMP/gitleaks.tar.gz
+          curl -fsSL --retry 5 --retry-all-errors -o "$archive" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v$GITLEAKS_VERSION/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "$GITLEAKS_SHA256  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" git --redact --no-banner --verbose --log-opts="--full-history --all --diff-merges=first-parent"
+
+  test:
+    name: Test
+    needs: version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-dev libfontconfig-dev libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev libpipewire-0.3-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-pipewire
+
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-15
+        with:
+          toolchain: ${{ needs.version.outputs.rust }}
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-deny@0.22.3
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Check the licenses and sources of the dependencies
+        run: cargo deny --locked check bans licenses sources
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked
+
+      # A new advisory comes by itself, with no change here, so that it does not hold a release back.
+      - name: Check the dependencies for known vulnerabilities
+        run: |
+          cargo deny --locked check advisories && exit 0
+          [ "$GITHUB_REF" = refs/heads/dev ] && exit 1
+          echo "::warning::cargo-deny has something on the dependencies, see the log of this step"
+
+  # A single AppImage for every distribution: packaging/Dockerfile says how, and packaging/bundle.sh refuses one that
+  # would not start on old systems.
+  appimage:
+    name: AppImage
+    needs: version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set the version
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          sed -i "0,/^version = \".*\"/s//version = \"$VERSION\"/" Cargo.toml
+          sed -i "/^name = \"airsecond\"$/{n;s/^version = \".*\"/version = \"$VERSION\"/}" Cargo.lock
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: packaging
+          build-args: RUST=${{ needs.version.outputs.rust }}
+          load: true
+          tags: airsecond-appimage
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build
+        env:
+          IMAGE: airsecond-appimage
+        run: sh packaging/appimage.sh
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: airsecond-${{ needs.version.outputs.version }}
+          path: dist/AirSecond-x86_64.AppImage
+          if-no-files-found: error
+          retention-days: 14
+
+  start:
+    name: Start on ${{ matrix.distribution }}
+    needs: [version, appimage]
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        distribution: ["ubuntu:22.04", "debian:12", "ubuntu:24.04", "fedora:43", "archlinux:latest"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: airsecond-${{ needs.version.outputs.version }}
+          path: dist
+
+      - name: Start it
+        run: docker run --rm -v "$PWD:/src:ro" "${{ matrix.distribution }}" bash /src/packaging/start.sh
+
+  release:
+    name: Release
+    needs: [version, secrets, test, appimage, start]
+    if: needs.version.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: airsecond-${{ needs.version.outputs.version }}
+          path: dist
+
+      # An older commit that is run again must not take what a newer one has brought away from people.
+      - name: See whether a release of this commit makes sense
+        id: sense
+        run: |
+          newest=$(git tag --list 'v*.*.*' --sort=v:refname | tail -1)
+          if [ -n "$newest" ] && ! git merge-base --is-ancestor "$newest" HEAD; then
+            echo "::notice::$newest is of a later commit, and has what this one brings"
+          elif git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
+            echo "::error::v$VERSION exists by now: run all jobs again"
+            exit 1
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Installed copies take nothing else. The key has to be the one that they know.
+      - name: Write latest.json
+        if: steps.sense.outputs.release
+        env:
+          UPDATE_KEY: ${{ secrets.UPDATE_KEY }}
+        run: sh packaging/sign.sh "$VERSION"
+
+      # gh uploads to a draft and publishes it at the end. One that broke off begins anew.
+      - name: Publish v${{ needs.version.outputs.version }}
+        if: steps.sense.outputs.release
+        run: |
+          (cd dist && sha256sum AirSecond-x86_64.AppImage | tee SHA256SUMS)
+          author=$(gh release view "v$VERSION" --json isDraft,author --jq 'select(.isDraft) | .author.login' 2>/dev/null || true)
+          if [ "$author" = "github-actions[bot]" ]; then gh release delete "v$VERSION" --yes; fi
+          gh release create "v$VERSION" dist/AirSecond-x86_64.AppImage dist/latest.json dist/SHA256SUMS \
+            --target "$GITHUB_SHA" --title "AirSecond $VERSION" --generate-notes

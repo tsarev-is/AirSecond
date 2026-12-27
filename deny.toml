@@ -1,0 +1,36 @@
+# What the dependencies may be, for `cargo deny check`.
+[graph]
+targets = ["x86_64-unknown-linux-gnu"]
+
+[advisories]
+# A crate with no maintainer is not a hole. Only those that this program itself asks for can be replaced here.
+unmaintained = "workspace"
+yanked = "warn"
+ignore = [
+    { id = "RUSTSEC-2026-0724", reason = "fixed in zbus 6, which Slint does not take yet; on the session bus, only the user's own programs could cut this one off" },
+]
+
+[licenses]
+# The program is under the LGPL, and as a binary under the GPL-3.0: these fit it.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "GPL-3.0-only",
+    "ISC",
+    "LGPL-3.0-or-later",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+[bans]
+multiple-versions = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
