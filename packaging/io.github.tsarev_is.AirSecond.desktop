@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=AirSecond
+Comment=Use a TV as an extra screen or loudspeaker
+Comment[ru]=Телевизор как второй экран или колонка
+Exec=airsecond
+Icon=io.github.tsarev_is.AirSecond
+Terminal=false
+Categories=Utility;
