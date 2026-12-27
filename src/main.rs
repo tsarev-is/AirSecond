@@ -14,6 +14,7 @@ mod setup;
 mod speaker;
 mod supervisor;
 mod trouble;
+mod update;
 
 use airplay::Size;
 use anyhow::{Result, bail};
@@ -22,7 +23,6 @@ use config::{Instance, Known, Phase, Secrets, Settings, Sound, State, Stored};
 use discovery::Receiver;
 use setup::Step;
 use std::io::{BufRead, IsTerminal, Write};
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use supervisor::{Options, Supervisor};
@@ -44,7 +44,14 @@ enum Command {
         wait: bool,
     },
     /// Connect as soon as the receiver is on, with nothing but an icon in the tray
-    Tray,
+    Tray {
+        /// Do not connect
+        #[arg(long, hide = true)]
+        idle: bool,
+    },
+    /// Load everything and tell the version. Older versions run this before they install a new one, so it has to stay.
+    #[command(hide = true)]
+    Trial,
     /// Disconnect and remove the screen
     Stop,
     /// Show what the program is doing
@@ -63,6 +70,8 @@ enum Command {
     Sound { place: Sound },
     /// Connect whenever you log in
     Autostart { state: Switch },
+    /// Install the newest version, or turn the daily look for one on or off
+    Update { state: Option<Switch> },
     /// Check what this computer can do
     Check,
     /// Connect in the foreground, with a log
@@ -83,11 +92,11 @@ enum Switch {
 
 fn main() -> ExitCode {
     let arguments = Arguments::parse();
-    unpack();
+    launch::inside();
     let level = if matches!(arguments.command, Some(Command::Run { .. })) { "info" } else { "warn" };
     let own = format!("{level},mdns_sd=off,zbus=warn,tracing=warn");
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(own)).init();
-    match arguments.command.map_or_else(|| app::run(true), execute) {
+    match arguments.command.map_or_else(|| app::run(true, false), execute) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error:#}");
@@ -99,33 +108,11 @@ fn main() -> ExitCode {
     }
 }
 
-/// Makes the libraries in an AppImage find each other.
-fn unpack() {
-    let Some(place) = std::env::var_os("APPDIR").map(PathBuf::from) else { return };
-    let libraries = place.join("usr/lib");
-    let plugins = libraries.join("gstreamer-1.0");
-    if !plugins.is_dir() {
-        return;
-    }
-    // SAFETY: there are no other threads yet.
-    unsafe {
-        std::env::set_var("PIPEWIRE_MODULE_DIR", libraries.join("pipewire-0.3"));
-        std::env::set_var("SPA_PLUGIN_DIR", libraries.join("spa-0.2"));
-        std::env::set_var("PIPEWIRE_CONFIG_DIR", place.join("usr/share/pipewire"));
-        std::env::set_var("GST_PLUGIN_SYSTEM_PATH_1_0", plugins);
-        // The helper that looks at plugins is not in there, and the list of the
-        // computer's own plugins would be wrong.
-        std::env::set_var("GST_REGISTRY_FORK", "no");
-        if let Ok(directory) = config::runtime() {
-            std::env::set_var("GST_REGISTRY_1_0", directory.join("plugins"));
-        }
-    }
-}
-
 fn execute(command: Command) -> Result<()> {
     match command {
         Command::Start { wait } => start(wait),
-        Command::Tray => app::run(false),
+        Command::Tray { idle } => app::run(false, !idle),
+        Command::Trial => trial(),
         Command::Stop => stop(),
         Command::Status => status(),
         Command::List => list(),
@@ -156,6 +143,13 @@ fn execute(command: Command) -> Result<()> {
             let on = matches!(state, Switch::On);
             launch::at_login(on)?;
             println!("{}", if on { "Connects whenever you log in." } else { "Connects only when started." });
+            Ok(())
+        }
+        Command::Update { state: None } => update(),
+        Command::Update { state: Some(state) } => {
+            let on = matches!(state, Switch::On);
+            Settings::update(|settings| settings.updates = on)?;
+            println!("{}", if on { "Looks for new versions." } else { "Does not look for new versions by itself." });
             Ok(())
         }
         Command::Check => check(),
@@ -331,6 +325,39 @@ fn pair(receiver: Option<&str>) -> Result<Known> {
     };
     println!("Paired with {}.", known.name);
     Ok(known)
+}
+
+fn update() -> Result<()> {
+    if !update::possible() {
+        bail!("only the AppImage can update itself, get the new version the way you got this one");
+    }
+    let Some(release) = update::look()? else {
+        println!("{} is the newest version.", update::Version::own());
+        return Ok(());
+    };
+    let terminal = std::io::stdout().is_terminal();
+    update::install(&release, |percent| {
+        if terminal {
+            print!("\rGetting {}… {percent} %", release.version);
+            let _ = std::io::stdout().flush();
+        }
+    })?;
+    println!("{}Installed {}. It takes effect at the next start.", if terminal { "\r" } else { "" }, release.version);
+    Ok(())
+}
+
+fn trial() -> Result<()> {
+    let elements = ["pipewiresrc", "imagefreeze", "videoconvertscale", "capsfilter", "x264enc", "h264parse", "appsink"];
+    for name in elements {
+        if !capture::has_element(name) {
+            bail!("{name} cannot be loaded");
+        }
+    }
+    if ["WAYLAND_DISPLAY", "DISPLAY"].iter().any(|name| std::env::var_os(name).is_some_and(|name| !name.is_empty())) {
+        app::trial()?;
+    }
+    println!("airsecond {}", update::Version::own());
+    Ok(())
 }
 
 fn check() -> Result<()> {

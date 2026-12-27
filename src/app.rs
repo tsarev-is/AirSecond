@@ -10,6 +10,7 @@ use crate::discovery::{self, Receiver};
 use crate::launch;
 use crate::setup::{self, Code, Step};
 use crate::trouble::{self, Problem};
+use crate::update::{self, Release};
 use anyhow::{Context, Result};
 use slint::{CloseRequestResponse, ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 use std::cell::{Cell, OnceCell, RefCell};
@@ -28,6 +29,10 @@ const BEGINNING: Duration = Duration::from_secs(20);
 const QUESTION: Duration = Duration::from_millis(1200);
 /// At login, the tray may come up later than this program.
 const TRAY: Duration = Duration::from_secs(40);
+/// Not at once, since the network may only come up after the login.
+const FIRST_LOOK: Duration = Duration::from_secs(20);
+const NEXT_LOOK: Duration = Duration::from_secs(24 * 60 * 60);
+const LATER_LOOK: Duration = Duration::from_secs(60 * 60);
 const PATH: &str = "/io/github/tsarev_is/AirSecond";
 const INTERFACE: &str = "org.freedesktop.Application";
 /// In the order of the window's list, after the automatic one.
@@ -71,6 +76,13 @@ struct App {
     setup: RefCell<Setup>,
     /// The settings file that the window shows.
     shown: Cell<Option<SystemTime>>,
+    /// A newer version of this program.
+    release: RefCell<Option<Release>>,
+    installing: Cell<bool>,
+    /// The new version is in place, and waits for this process to end.
+    replaced: Cell<bool>,
+    /// The user wants this program to end, whatever else happens.
+    leaving: Cell<bool>,
 }
 
 /// What this process knows about the other one.
@@ -136,6 +148,8 @@ impl App {
         window.on_connect(|| here(App::connect));
         window.on_disconnect(|| here(App::disconnect));
         window.on_apply_settings(|| here(App::apply));
+        window.on_update(|| here(App::update));
+        window.set_updatable(update::possible());
         window.on_apply_limit(|| here(App::apply_soon));
         // This is told while a picture of the window is drawn, whose size has to stay.
         window.on_fit(|| Timer::single_shot(Duration::ZERO, || here(App::fit)));
@@ -151,6 +165,10 @@ impl App {
             connection: RefCell::default(),
             setup: RefCell::default(),
             shown: Cell::default(),
+            release: RefCell::default(),
+            installing: Cell::default(),
+            replaced: Cell::default(),
+            leaving: Cell::default(),
         })
     }
 
@@ -184,14 +202,22 @@ impl App {
         tray.on_open_window(|| here(App::show));
         tray.on_connect(|| here(App::connect));
         tray.on_disconnect(|| here(App::disconnect));
+        tray.on_update(|| {
+            here(|app| {
+                app.show();
+                app.update();
+            });
+        });
         tray.on_quit(|| here(App::quit));
         let _ = self.tray.set(tray);
         self.shown.set(None);
         self.look();
+        self.show_release();
         Ok(())
     }
 
     fn quit(&self) {
+        self.leaving.set(true);
         let _ = self.window.hide();
         if let Some(tray) = self.tray.get() {
             let _ = tray.hide();
@@ -283,6 +309,7 @@ impl App {
         });
         self.window.set_limit(settings.bitrate.unwrap_or_default() as i32);
         self.window.set_at_login(launch::starts_at_login());
+        self.window.set_updates(settings.updates);
     }
 
     /// Saves what the user has chosen. The running program notices by itself.
@@ -299,7 +326,9 @@ impl App {
         let limit = Some(self.window.get_limit()).filter(|limit| *limit > 0);
         let limit = limit.map(|limit| limit.clamp(*LIMITS.start(), *LIMITS.end()));
         self.window.set_limit(limit.unwrap_or_default());
+        let updates = self.window.get_updates();
         let saved = Settings::update(|settings| {
+            settings.updates = updates;
             (settings.screen, settings.sound) = (screen, sound);
             settings.bitrate = limit.map(|limit| limit as u32);
             match resolution.checked_sub(1).map(|index| SIZES.get(index)) {
@@ -368,6 +397,43 @@ impl App {
             later(|app| {
                 app.connection.borrow_mut().ending = false;
                 app.look();
+            });
+        });
+    }
+
+    fn show_release(&self) {
+        let version = self.release.borrow().as_ref().map(|release| release.version.to_string()).unwrap_or_default();
+        if let Some(tray) = self.tray.get() {
+            tray.set_version(version.as_str().into());
+        }
+        self.window.set_version(version.into());
+    }
+
+    /// Gets the new version and starts it. A connection is another process, and goes on with the old one until it ends.
+    fn update(&self) {
+        let Some(release) = self.release.borrow().clone() else { return };
+        if self.installing.replace(true) {
+            return;
+        }
+        self.finish_typing();
+        self.window.set_update_problem("".into());
+        self.window.set_update_percent(0);
+        thread(move || {
+            let result = update::install(&release, |percent| {
+                later(move |app| app.window.set_update_percent(percent.into()));
+            });
+            later(move |app| match result {
+                Ok(()) if app.leaving.get() => {}
+                Ok(()) => {
+                    app.replaced.set(true);
+                    let _ = slint::quit_event_loop();
+                }
+                Err(error) => {
+                    log::warn!("no update: {error:#}");
+                    app.installing.set(false);
+                    app.window.set_update_percent(-1);
+                    app.window.set_update_problem(sentence(&format!("{error:#}")).into());
+                }
             });
         });
     }
@@ -471,6 +537,33 @@ impl App {
     }
 }
 
+/// Looks for a new version every day, or some time later when the network is gone.
+fn watch_releases() {
+    let mut next = Instant::now() + FIRST_LOOK;
+    loop {
+        std::thread::sleep(FIRST_LOOK);
+        if Instant::now() < next || !Settings::load().is_ok_and(|settings| settings.updates) {
+            continue;
+        }
+        next = Instant::now()
+            + match update::look() {
+                Ok(release) => {
+                    later(|app| {
+                        if !app.installing.get() {
+                            app.release.replace(release);
+                            app.show_release();
+                        }
+                    });
+                    NEXT_LOOK
+                }
+                Err(error) => {
+                    log::info!("{error:#}");
+                    LATER_LOOK
+                }
+            };
+    }
+}
+
 /// Makes the receiver show a code, after a wrong one again.
 fn introduce(address: SocketAddr, round: u64, problem: Option<Problem>) {
     match setup::begin(address) {
@@ -534,8 +627,15 @@ fn has_tray(bus: &Bus) -> bool {
     proxy.and_then(|proxy| proxy.get_property::<bool>("IsStatusNotifierHostRegistered")).unwrap_or(false)
 }
 
+/// Opens the way to the desktop, without anything to see.
+pub fn trial() -> Result<()> {
+    let window = MainWindow::new().context("open a window")?;
+    window.window().scale_factor();
+    Ok(())
+}
+
 /// Runs the window and the tray icon, or only the icon.
-pub fn run(visible: bool) -> Result<()> {
+pub fn run(visible: bool, connect: bool) -> Result<()> {
     launch::register()?;
     let bus = match alone(visible) {
         Ok(Some(bus)) => Some(bus),
@@ -545,7 +645,7 @@ pub fn run(visible: bool) -> Result<()> {
             None
         }
     };
-    if !visible && setup::ready()? && Instance::running().is_none() {
+    if connect && setup::ready()? && Instance::running().is_none() {
         launch::background(true)?;
     }
     let app = App::new().context("open a window")?;
@@ -578,9 +678,21 @@ pub fn run(visible: bool) -> Result<()> {
             let _ = slint::quit_event_loop();
         }
     });
+    if update::possible() {
+        thread(watch_releases);
+    }
     let result = slint::run_event_loop_until_quit().context("run the window");
-    drop(bus);
-    result
+    if let Some(bus) = bus {
+        // The next one would take this process for one that stays.
+        let _ = bus.release_name(APP);
+    }
+    let replaced = APP_HERE.with(|app| {
+        app.get().filter(|app| app.replaced.get() && !app.leaving.get()).map(|app| app.window.window().is_visible())
+    });
+    match replaced {
+        Some(visible) => result.and_then(|()| launch::again(visible)),
+        None => result,
+    }
 }
 
 #[cfg(test)]

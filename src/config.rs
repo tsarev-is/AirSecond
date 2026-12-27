@@ -108,6 +108,8 @@ pub struct Settings {
     /// Whether the receiver is an extra screen, or only a loudspeaker.
     pub screen: bool,
     pub sound: Sound,
+    /// Whether to look for new versions of this program.
+    pub updates: bool,
 }
 
 impl Default for Settings {
@@ -120,6 +122,7 @@ impl Default for Settings {
             place: None,
             screen: true,
             sound: Sound::Computer,
+            updates: true,
         }
     }
 }

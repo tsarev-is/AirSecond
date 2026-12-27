@@ -25,6 +25,73 @@ const ENVIRONMENT: [&str; 12] = [
     "LANG",
 ];
 
+/// What `inside` changes, which would lead other programs into a mount that will be gone.
+const OWN: [&str; 7] = [
+    "PIPEWIRE_MODULE_DIR",
+    "SPA_PLUGIN_DIR",
+    "PIPEWIRE_CONFIG_DIR",
+    "GST_PLUGIN_SYSTEM_PATH_1_0",
+    "GIO_MODULE_DIR",
+    "GST_REGISTRY_FORK",
+    "GST_REGISTRY_1_0",
+];
+/// These would bring the computer's own plugins in, which do not fit the libraries of an AppImage.
+const FOREIGN: [&str; 5] = [
+    "GST_PLUGIN_PATH",
+    "GST_PLUGIN_PATH_1_0",
+    "GST_PLUGIN_LOADING_WHITELIST",
+    "GST_REGISTRY_UPDATE",
+    "GIO_EXTRA_MODULES",
+];
+
+/// Makes the libraries in an AppImage find each other. To be called before there are other threads.
+pub fn inside() {
+    let Some(place) = std::env::var_os("APPDIR").map(PathBuf::from) else { return };
+    let libraries = place.join("usr/lib");
+    let plugins = libraries.join("gstreamer-1.0");
+    if !plugins.is_dir() {
+        return;
+    }
+    // The helper that looks at plugins is not in there, and the list of the
+    // computer's own plugins would be wrong.
+    let registry = config::runtime().map(|directory| directory.join("plugins")).unwrap_or_default();
+    let values = [
+        libraries.join("pipewire-0.3"),
+        libraries.join("spa-0.2"),
+        place.join("usr/share/pipewire"),
+        plugins,
+        // There are none in there, and the computer's ones are for another GLib.
+        libraries.join("gio"),
+        "no".into(),
+        registry,
+    ];
+    // SAFETY: there are no other threads yet.
+    unsafe {
+        for name in FOREIGN {
+            std::env::remove_var(name);
+        }
+        for (name, value) in OWN.into_iter().zip(values).filter(|(_, value)| !value.as_os_str().is_empty()) {
+            std::env::set_var(name, value);
+        }
+    }
+}
+
+/// An AppImage stays mounted for as long as someone has its pipe, which a new program would inherit.
+fn let_go(command: &mut Command) {
+    // SAFETY: plain system calls, which mark all files but the usual three to be closed.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::syscall(libc::SYS_close_range, 3, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC) != 0 {
+                // Before Linux 5.11.
+                for file in 3..1024 {
+                    libc::fcntl(file, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
 /// This program's file. An AppImage is mounted at another place every time, so
 /// that only the image itself can be started again.
 fn program() -> Result<PathBuf> {
@@ -116,6 +183,7 @@ pub fn background(wait: bool) -> Result<()> {
     let log = File::create(config::runtime()?.join("log"))?;
     let mut command = Command::new(program()?);
     command.args(run).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
+    let_go(&mut command);
     // SAFETY: setsid is safe to call between fork and exec.
     unsafe {
         command.pre_exec(|| {
@@ -127,6 +195,20 @@ pub fn background(wait: bool) -> Result<()> {
         Ok(_) => Ok(()),
         Err(error) => bail!("start in the background: {error}"),
     }
+}
+
+/// Becomes the program in the file that has replaced this one's, with the window or only the tray icon.
+/// The process stays the same, since a desktop may end what is left of a program whose first process is gone.
+pub fn again(visible: bool) -> Result<()> {
+    let mut command = Command::new(program()?);
+    if !visible {
+        command.args(["tray", "--idle"]);
+    }
+    for name in OWN {
+        command.env_remove(name);
+    }
+    let_go(&mut command);
+    Err(command.exec()).context("start the new version")
 }
 
 /// Ends the program that is running, if there is one.
