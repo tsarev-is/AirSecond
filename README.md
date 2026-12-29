@@ -78,6 +78,9 @@ Start it, choose the TV and enter the code that it shows. After that one button 
 - **Sound** plays on this computer, on the TV, or on both at once. While it goes to the TV, the TV is the computer's
   default output, and the previous one comes back at the end.
 - **Picture settings** hold the resolution and an upper limit for the bitrate. Both are fine on automatic.
+  On a steady connection, turn on **Low latency** to make the pointer more responsive. This reconnects the TV and
+  asks it to show pictures after 60 ms instead of 112 ms. The TV can add its own delay. Turn it off if the picture
+  stutters or the sound breaks up.
 - **Start at login** connects as soon as the TV is on.
 
 Closing the window leaves the program in the tray. GNOME only has a tray with the AppIndicator extension. Without it,
@@ -95,6 +98,7 @@ airsecond sound tv             # or computer, or both
 airsecond screen off           # sound only
 airsecond resolution 1920x1080 # or auto
 airsecond bitrate 20           # upper limit in Mbit/s, or auto
+airsecond low-latency on       # off restores the usual delay
 airsecond autostart on
 airsecond update                # install the newest version, `update off` stops looking for it
 airsecond list                 # receivers in the network

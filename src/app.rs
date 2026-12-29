@@ -179,10 +179,12 @@ impl App {
         if window.is_visible() && !window.is_minimized() {
             let _ = self.window.hide();
         }
+        // Wayland can keep the first size it sees. Measure the actual controls
+        // before showing the window, while the search screen is still hidden.
+        self.look();
         if let Err(error) = self.window.show() {
             log::error!("no window: {error}");
         }
-        self.look();
     }
 
     fn close(&self) {
@@ -308,6 +310,7 @@ impl App {
             Some(position) => position.unwrap_or(SIZES.len()) as i32 + 1,
         });
         self.window.set_limit(settings.bitrate.unwrap_or_default() as i32);
+        self.window.set_low_latency(settings.low_latency);
         self.window.set_at_login(launch::starts_at_login());
         self.window.set_updates(settings.updates);
     }
@@ -331,6 +334,7 @@ impl App {
             settings.updates = updates;
             (settings.screen, settings.sound) = (screen, sound);
             settings.bitrate = limit.map(|limit| limit as u32);
+            settings.low_latency = self.window.get_low_latency();
             match resolution.checked_sub(1).map(|index| SIZES.get(index)) {
                 None => settings.resolution = None,
                 Some(Some(size)) => settings.resolution = Some(*size),
@@ -651,10 +655,10 @@ pub fn run(visible: bool, connect: bool) -> Result<()> {
     let app = App::new().context("open a window")?;
     app.timer.start(TimerMode::Repeated, LOOK, || here(App::look));
     if visible {
-        app.show();
         if Settings::load()?.receiver.is_none() {
             app.search();
         }
+        app.show();
     }
     APP_HERE.with(|here| here.set(app).ok().context("a second window"))?;
     let watching = bus.clone();
@@ -699,6 +703,42 @@ pub fn run(visible: bool, connect: bool) -> Result<()> {
 mod tests {
     use super::*;
     use crate::config::Phase as Worker;
+
+    #[test]
+    fn moving_between_scales_repaints_both_buffers() {
+        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel};
+        use slint::platform::{self, Platform, WindowAdapter, WindowEvent};
+        use std::rc::Rc;
+
+        struct Desktop(Rc<MinimalSoftwareWindow>);
+        impl Platform for Desktop {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::SwappedBuffers);
+        platform::set_platform(Box::new(Desktop(window.clone()))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        ui.set_phase(Phase::Connected);
+        ui.show().unwrap();
+        for scale_factor in [1.0, 2.0, 1.25, 1.0] {
+            window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
+            window.set_size(slint::LogicalSize::new(404.0, 560.0));
+            let size = window.size();
+            let mut pixels = vec![Rgb565Pixel::default(); (size.width * size.height) as usize];
+            // After a move the old rows no longer line up in either buffer.
+            for _ in 0..2 {
+                window.request_redraw();
+                assert!(window.draw_if_needed(|renderer| {
+                    let region = renderer.render(&mut pixels, size.width as usize);
+                    let painted: u32 = region.iter().map(|(_, rect)| rect.width * rect.height).sum();
+                    assert_eq!(painted, size.width * size.height, "scale {scale_factor}");
+                }));
+            }
+        }
+        ui.hide().unwrap();
+    }
 
     fn state(phase: Worker, worked: bool, problem: bool) -> State {
         let problem = problem.then(|| Problem { cause: trouble::Cause::Other, text: "x".into() });

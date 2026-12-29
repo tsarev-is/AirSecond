@@ -75,6 +75,9 @@ msgstr "Предел в Мбит/с"
 msgid "Looking for TVs…"
 msgstr "Ищу телевизоры…"
 
+msgid "Low latency"
+msgstr "Низкая задержка"
+
 msgid "Make sure your TV is on and connected to the same network as this computer."
 msgstr "Проверьте, что телевизор включён и находится в одной сети с компьютером."
 

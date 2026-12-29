@@ -739,6 +739,7 @@ export component MainWindow inherits Window {
     in-out property <Output> output: Output.screen-computer;
     in-out property <int> resolution: 0;
     in-out property <int> limit: 0;
+    in-out property <bool> low-latency: false;
     in-out property <bool> at-login: false;
 
     /// Whether this program can replace itself, and whether it looks for new versions.
@@ -888,8 +889,14 @@ export component MainWindow inherits Window {
     icon: @image-url("icons/app.svg");
     min-width: 404px;
     max-width: 404px;
+    // Keep the main controls in view. Longer lists and expanded settings
+    // can still scroll on a small desktop.
+    min-height: min(fitting, 560px);
     preferred-height: fitting;
-    background: T.paper;
+    // On Wayland a scale change can reuse a buffer with a different row stride.
+    // Depend on physical pixels so Slint repaints the whole window, even when
+    // its logical size stays the same.
+    background: self.width >= 1phx && self.height >= 1phx ? T.paper : transparent;
     default-font-size: 15px;
 
     changed phase => { scroll.content-y = 0px; }
@@ -1149,6 +1156,16 @@ export component MainWindow inherits Window {
                             update(n) => {
                                 root.limit = n;
                                 root.apply-limit();
+                            }
+                        }
+
+                        Toggle {
+                            label: @tr("Low latency");
+                            checked: root.low-latency;
+
+                            activate => {
+                                root.low-latency = !root.low-latency;
+                                root.apply-settings();
                             }
                         }
                     }

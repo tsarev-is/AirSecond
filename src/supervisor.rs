@@ -20,9 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const FPS: u32 = 60;
-/// From the screen to the receiver's. Most of it covers uneven Wi-Fi.
-const LATENCY: Duration = Duration::from_millis(112);
-/// The same without a picture. Players know about it, and with less, televisions
+/// Sound latency without a picture. Players know about it, and with less, televisions
 /// play in pieces or not at all.
 const SOUND_LATENCY: Duration = Duration::from_millis(500);
 /// When that is really heard: without a picture, televisions add some of their own.
@@ -105,7 +103,7 @@ impl Hearing {
             Sound::Computer if !settings.screen => Sound::Tv,
             wanted => wanted,
         };
-        let delay = if settings.screen { LATENCY + SOUND_LAG } else { SOUND_HEARD };
+        let delay = if settings.screen { settings.screen_latency() + SOUND_LAG } else { SOUND_HEARD };
         let plan = Plan { both: wanted == Sound::Both, delay, tell: !settings.screen };
         let result = self.play(wanted, plan, &state.receiver, output).context("no sound");
         state.sound = if result.is_ok() { wanted } else { Sound::Computer };
@@ -334,7 +332,8 @@ impl Supervisor {
         if replaced(&self.receiver, &Settings::load()?) {
             return Ok(Outcome::Again);
         }
-        let reserved = connection.reserve(LATENCY)?;
+        let latency = self.settings.screen_latency();
+        let reserved = connection.reserve(latency)?;
         // Some receivers only know their display once they are reserved.
         let (size, choice) = self.choose(&reserved.info)?;
         let limit = self.limit(size);
@@ -348,7 +347,12 @@ impl Supervisor {
             return Err(error);
         }
         let mut stream = reserved.stream(choice.codec)?;
-        log::info!("showing {size} at up to {} Mbit/s with {}", limit / 1_000_000, choice.name());
+        log::info!(
+            "showing {size} at up to {} Mbit/s with {}, requested latency {} ms",
+            limit / 1_000_000,
+            choice.name(),
+            latency.as_millis()
+        );
         self.state.resolution = Some(size);
         self.state.encoder = choice.name().into();
         self.state.missing = 0;
@@ -530,7 +534,9 @@ impl Supervisor {
                 Ok(Change::Settings) => {
                     let new = Settings::load()?;
                     let changed = replaced(&self.receiver, &new)
-                        || (new.resolution, new.screen) != (self.settings.resolution, self.settings.screen);
+                        || new.resolution != self.settings.resolution
+                        || new.screen != self.settings.screen
+                        || new.low_latency != self.settings.low_latency;
                     let sound = new.sound != self.settings.sound;
                     let bitrate = new.bitrate != self.settings.bitrate;
                     self.settings = new;

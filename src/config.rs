@@ -13,7 +13,7 @@ use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 const NAME: &str = "airsecond";
 
@@ -101,6 +101,8 @@ pub struct Settings {
     /// Upper limit in Mbit/s, by resolution if absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bitrate: Option<u32>,
+    /// Ask the receiver to show pictures sooner on a steady connection.
+    pub low_latency: bool,
     /// By resolution, since a size that suits one is unreadable at another.
     pub scales: BTreeMap<Size, f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -118,6 +120,7 @@ impl Default for Settings {
             receiver: None,
             resolution: None,
             bitrate: None,
+            low_latency: false,
             scales: BTreeMap::new(),
             place: None,
             screen: true,
@@ -132,6 +135,12 @@ impl Stored for Settings {
 }
 
 impl Settings {
+    /// Time allowed for encoding, delivery and decoding. The usual value
+    /// leaves more room for uneven Wi-Fi.
+    pub fn screen_latency(&self) -> Duration {
+        Duration::from_millis(if self.low_latency { 60 } else { 112 })
+    }
+
     /// Without a remembered one, text gets as large as at 1080p.
     pub fn scale(&self, size: Size) -> f64 {
         let usual = (f64::from(size.height) / 1080.0 * 4.0).round() / 4.0;
@@ -278,6 +287,16 @@ mod tests {
         assert!(json.contains("\"3840x2160\":1.25"), "{json}");
         assert_eq!(serde_json::from_str::<Settings>(&json).unwrap(), settings);
         assert_eq!(serde_json::from_str::<Settings>(r#"{"later": 1}"#).unwrap(), Settings::default());
+    }
+
+    #[test]
+    fn shorter_latency_is_opt_in() {
+        let mut settings: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.screen_latency(), Duration::from_millis(112));
+        settings.low_latency = true;
+        let saved = serde_json::to_string(&settings).unwrap();
+        let loaded: Settings = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.screen_latency(), Duration::from_millis(60));
     }
 
     #[test]

@@ -64,6 +64,8 @@ enum Command {
     Resolution { value: String },
     /// Limit the bitrate to a number of Mbit/s, or `auto`
     Bitrate { value: String },
+    /// Ask the TV to show pictures sooner on a steady connection
+    LowLatency { state: Switch },
     /// Use the receiver as a screen, or only for sound
     Screen { state: Switch },
     /// Choose where sound is played
@@ -129,6 +131,10 @@ fn execute(command: Command) -> Result<()> {
                 _ => bail!("the bitrate is a number from 2 to 150, or auto"),
             };
             Settings::update(|settings| settings.bitrate = bitrate)?;
+            announce()
+        }
+        Command::LowLatency { state } => {
+            Settings::update(|settings| settings.low_latency = matches!(state, Switch::On))?;
             announce()
         }
         Command::Screen { state } => {
